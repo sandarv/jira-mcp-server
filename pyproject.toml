@@ -1,0 +1,11 @@
+[project]
+name = "jira-mcp-server"
+version = "0.1.0"
+description = "MCP server for JIRA integration with Claude Code"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.0.0",
+    "jira>=3.8.0",
+    "python-dotenv>=1.0.1",
+    "requests>=2.31.0",
+]
