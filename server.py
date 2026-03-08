@@ -10,7 +10,10 @@ Required environment variables:
     JIRA_API_TOKEN  - Personal Access Token (PAT) for JIRA Server/Data Center
 
 Optional environment variables:
-    JIRA_USERNAME   - Your JIRA username (used as default for assignee/query tools)
+    JIRA_USERNAME            - Your JIRA username (used as default for assignee/query tools)
+    JIRA_DEFAULT_PROJECT     - Default project key/name if set_jira_project is not called
+    JIRA_DEFAULT_BOARD       - Default board name for sprint tools when board_name is omitted
+    JIRA_DEFAULT_TEMPO_TEAM  - Default Tempo team for team-based tools when team_name is omitted
 """
 
 import json
@@ -39,6 +42,8 @@ PRIORITY_ORDER = ["Blocker", "Critical", "Major", "Minor", "Trivial", "Unassigne
 # Session state
 # ---------------------------------------------------------------------------
 _project_key: str | None = None
+_resolved_board: dict | None = None
+_resolved_tempo_team: dict | None = None
 
 # ---------------------------------------------------------------------------
 # JIRA client helpers
@@ -129,12 +134,115 @@ def _build_story(issue, base_url: str, sprint_name: str | None = None) -> dict:
   }
 
 
-def _require_project_key() -> str:
-  if not _project_key:
+def _get_env_default(name: str) -> str | None:
+  value = os.getenv(name)
+  if value is None:
+    return None
+  value = value.strip()
+  return value if value else None
+
+
+def _resolve_project_key(jira: JIRA) -> str:
+  global _project_key
+  if _project_key:
+    return _project_key
+
+  default_project = _get_env_default("JIRA_DEFAULT_PROJECT")
+  if not default_project:
     raise ValueError(
-      "No JIRA project set. Use the 'set_jira_project' tool first to set your project."
+      "No JIRA project set. Use the 'set_jira_project' tool first or set JIRA_DEFAULT_PROJECT."
     )
-  return _project_key
+
+  try:
+    project = jira.project(default_project)
+    _project_key = project.key
+    return _project_key
+  except Exception:
+    all_projects = jira.projects()
+    needle = default_project.lower()
+    matches = [project for project in all_projects if needle in project.name.lower()]
+
+    if not matches:
+      raise ValueError(
+        f"JIRA default project '{default_project}' not found. "
+        "Update JIRA_DEFAULT_PROJECT or call set_jira_project."
+      )
+    if len(matches) > 1:
+      candidates = ", ".join(f"{project.key} ({project.name})" for project in matches)
+      raise ValueError(
+        f"JIRA default project '{default_project}' is ambiguous: {candidates}. "
+        "Use a more specific JIRA_DEFAULT_PROJECT or call set_jira_project."
+      )
+
+    _project_key = matches[0].key
+    return _project_key
+
+
+def _resolve_board(jira: JIRA, board_name: str | None) -> dict:
+  global _resolved_board
+  effective_board = board_name or _get_env_default("JIRA_DEFAULT_BOARD")
+  if not effective_board:
+    raise ValueError(
+      "No board identifier provided. Pass board_name or set JIRA_DEFAULT_BOARD."
+    )
+
+  cache_key = effective_board.lower()
+  if _resolved_board and _resolved_board["cache_key"] == cache_key:
+    return _resolved_board
+
+  board = None
+  if effective_board.isdigit():
+    target_id = int(effective_board)
+    start_at = 0
+    page_size = 50
+    while True:
+      boards_page = jira.boards(startAt=start_at, maxResults=page_size)
+      if not boards_page:
+        break
+      board = next((candidate for candidate in boards_page if int(candidate.id) == target_id), None)
+      if board:
+        break
+      if len(boards_page) < page_size:
+        break
+      start_at += len(boards_page)
+    if not board:
+      raise ValueError(f"No JIRA board found with ID '{effective_board}'.")
+  else:
+    boards = jira.boards(name=effective_board)
+    if not boards:
+      raise ValueError(
+        f"No JIRA sprint board found with name '{effective_board}'. "
+        "Please ensure the board exists and try again."
+      )
+    if len(boards) > 1:
+      candidates = "\n".join(f"  ID: {b.id}, Name: {b.name}" for b in boards)
+      raise ValueError(
+        f"Multiple boards match '{effective_board}'. "
+        f"Please specify which board you mean:\n{candidates}"
+      )
+    board = boards[0]
+
+  _resolved_board = {"id": board.id, "name": board.name, "cache_key": cache_key}
+  return _resolved_board
+
+
+def _resolve_tempo_team(jira: JIRA, team_name: str | None) -> dict:
+  global _resolved_tempo_team
+  effective_team_name = team_name or _get_env_default("JIRA_DEFAULT_TEMPO_TEAM")
+  if not effective_team_name:
+    raise ValueError(
+      "No Tempo team provided. Pass team_name or set JIRA_DEFAULT_TEMPO_TEAM."
+    )
+
+  if (
+    _resolved_tempo_team
+    and _resolved_tempo_team.get("name", "").lower() == effective_team_name.lower()
+  ):
+    return _resolved_tempo_team
+
+  tempo_team = _get_tempo_team_by_name(jira, effective_team_name)
+  _resolved_tempo_team = tempo_team
+  return tempo_team
 
 
 # ---------------------------------------------------------------------------
@@ -145,9 +253,9 @@ mcp = FastMCP(
   "jira",
   instructions=(
     "JIRA integration tools for managing stories, epics, sprints, and backlogs. "
-    "Start by calling set_jira_project with your project key or name before using "
-    "tools that require a project context (create_jira_story, find_jira_epics_by_name, "
-    "get_jira_stories_in_backlog)."
+    "Call set_jira_project with your project key or name, or set JIRA_DEFAULT_PROJECT. "
+    "You can also set JIRA_DEFAULT_BOARD and JIRA_DEFAULT_TEMPO_TEAM to avoid passing "
+    "board/team names on every call."
   ),
 )
 
@@ -195,8 +303,8 @@ def create_jira_story(
   title: str,
   description: str,
   acceptance_criteria: str,
-  team_name: str,
   epic_id: str,
+  team_name: str | None = None,
 ) -> str:
   """
   Create a new JIRA story under the specified epic and team.
@@ -208,13 +316,13 @@ def create_jira_story(
       title: Concise, descriptive story title.
       description: Detailed description of the work to be done.
       acceptance_criteria: Conditions for story completion (one per line).
-      team_name: The Tempo team name the story belongs to.
+      team_name: The Tempo team name the story belongs to. Uses JIRA_DEFAULT_TEMPO_TEAM if omitted.
       epic_id: The JIRA issue key of the parent epic (e.g. PROJ-123).
   """
-  project_key = _require_project_key()
   jira = _get_jira_client()
+  project_key = _resolve_project_key(jira)
 
-  tempo_team = _get_tempo_team_by_name(jira, team_name)
+  tempo_team = _resolve_tempo_team(jira, team_name)
 
   checklist_items = [
     {"name": line.strip().lstrip("-* ").strip(), "checked": False}
@@ -266,8 +374,8 @@ def find_jira_epics_by_name(epic_name: str) -> str:
   Args:
       epic_name: The name (or partial name) of the epic to search for.
   """
-  project_key = _require_project_key()
   jira = _get_jira_client()
+  project_key = _resolve_project_key(jira)
   base_url = jira.server_url
 
   jql = (
@@ -318,7 +426,7 @@ def get_jira_epic_by_id(epic_id: str) -> str:
 
 
 @mcp.tool()
-def get_jira_stories_in_sprint(board_name: str) -> str:
+def get_jira_stories_in_sprint(board_name: str | None = None) -> str:
   """
   Retrieve all open stories in the current active sprint for the specified board.
 
@@ -326,29 +434,39 @@ def get_jira_stories_in_sprint(board_name: str) -> str:
   each story.
 
   Args:
-      board_name: The JIRA board name whose active sprint to query.
+      board_name: The JIRA board name whose active sprint to query. Uses JIRA_DEFAULT_BOARD if omitted.
   """
   jira = _get_jira_client()
   base_url = jira.server_url
 
-  boards = jira.boards(name=board_name)
-  if not boards:
-    raise ValueError(
-      f"No JIRA sprint board found with name '{board_name}'. "
-      "Please ensure the board exists and try again."
-    )
-
-  if len(boards) > 1:
-    candidates = "\n".join(f"  ID: {b.id}, Name: {b.name}" for b in boards)
-    return (
-      f"Multiple boards match '{board_name}'. "
-      f"Please specify which board you mean:\n{candidates}"
-    )
-
-  board = boards[0]
-  active_sprints = jira.sprints(board.id, state="active")
+  board = _resolve_board(jira, board_name)
+  active_sprints = jira.sprints(board["id"], state="active")
   if not active_sprints:
-    return json.dumps({"stories": [], "total": 0, "source": "sprint"})
+    return json.dumps({
+      "board": board["name"],
+      "stories": [],
+      "total": 0,
+      "source": "sprint",
+    })
+
+  if len(active_sprints) > 1:
+    return json.dumps({
+      "board": board["name"],
+      "source": "sprint",
+      "error": "multiple_active_sprints",
+      "message": "Multiple active sprints found. Specify a board with a single active sprint.",
+      "sprints": [
+        {
+          "id": sprint.id,
+          "name": sprint.name,
+          "state": sprint.state,
+          "start_date": getattr(sprint, "startDate", None),
+          "end_date": getattr(sprint, "endDate", None),
+        }
+        for sprint in active_sprints
+      ],
+      "total": len(active_sprints),
+    })
 
   sprint = active_sprints[0]
   jql = (
@@ -366,22 +484,24 @@ def get_jira_stories_in_sprint(board_name: str) -> str:
 
 
 @mcp.tool()
-def get_jira_stories_in_backlog(team_name: str) -> str:
+def get_jira_stories_in_backlog(team_name: str | None = None) -> str:
   """
   Retrieve all open stories in the backlog for the specified team (not in any sprint).
 
   Stories are sorted by priority (highest first).
 
   Args:
-      team_name: The Tempo team name whose backlog to query.
+      team_name: The Tempo team name whose backlog to query. Uses JIRA_DEFAULT_TEMPO_TEAM if omitted.
   """
-  project_key = _require_project_key()
   jira = _get_jira_client()
+  project_key = _resolve_project_key(jira)
   base_url = jira.server_url
+  effective_team = _resolve_tempo_team(jira, team_name)
+  effective_team_name = effective_team.get("name", team_name)
 
   jql = (
     f'project = "{project_key}" AND issuetype = Story AND status != Done '
-    f'AND sprint is EMPTY AND Tempo_Team = "{team_name}" '
+    f'AND sprint is EMPTY AND Tempo_Team = "{effective_team_name}" '
     f"ORDER BY priority ASC, rank ASC"
   )
   issues = jira.search_issues(jql, maxResults=50)
@@ -488,8 +608,8 @@ def create_subtask(
       description: Detailed description of the subtask.
       assignee: JIRA username to assign the subtask to.
   """
-  project_key = _require_project_key()
   jira = _get_jira_client()
+  project_key = _resolve_project_key(jira)
   base_url = jira.server_url
 
   fields = {
@@ -559,7 +679,7 @@ def search_stories(query: str, max_results: int = 20) -> str:
   if is_jql:
     jql = query
   else:
-    project_key = _require_project_key()
+    project_key = _resolve_project_key(jira)
     jql = f'project = "{project_key}" AND text ~ "{query}" ORDER BY updated DESC'
 
   max_results = min(max_results, 50)
@@ -598,8 +718,8 @@ def get_my_stories(username: str | None = None, status_filter: str | None = None
   username = username or os.getenv("JIRA_USERNAME")
   if not username:
     raise ValueError("No username provided and JIRA_USERNAME is not set in environment.")
-  project_key = _require_project_key()
   jira = _get_jira_client()
+  project_key = _resolve_project_key(jira)
   base_url = jira.server_url
 
   jql = (
@@ -645,22 +765,18 @@ def get_boards(name_filter: str | None = None) -> str:
 
 
 @mcp.tool()
-def get_sprint_details(board_name: str, state: str = "active") -> str:
+def get_sprint_details(board_name: str | None = None, state: str = "active") -> str:
   """
   Get sprint details for a board, including sprint ID, name, dates, and state.
 
   Args:
-      board_name: The name of the JIRA board.
+      board_name: The name of the JIRA board. Uses JIRA_DEFAULT_BOARD if omitted.
       state: Sprint state filter: "active", "closed", or "future" (default: "active").
   """
   jira = _get_jira_client()
 
-  boards = jira.boards(name=board_name)
-  if not boards:
-    raise ValueError(f"No JIRA sprint board found with name '{board_name}'.")
-
-  board = boards[0]
-  sprints = jira.sprints(board.id, state=state)
+  board = _resolve_board(jira, board_name)
+  sprints = jira.sprints(board["id"], state=state)
 
   results = []
   for s in sprints:
@@ -670,7 +786,7 @@ def get_sprint_details(board_name: str, state: str = "active") -> str:
       "state": s.state,
       "start_date": getattr(s, "startDate", None),
       "end_date": getattr(s, "endDate", None),
-      "board": board.name,
+      "board": board["name"],
     })
 
   return json.dumps({"sprints": results, "total": len(results)})
